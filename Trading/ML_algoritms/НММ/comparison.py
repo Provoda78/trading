@@ -1,6 +1,6 @@
 from hmmlearn import hmm
 import numpy as np
-from HMM import HMM
+from HMM_new import HMM
 
 m = HMM(2, 3, random_state=0)
 start = (m.pi.copy(), m.A.copy(), m.B.copy())
