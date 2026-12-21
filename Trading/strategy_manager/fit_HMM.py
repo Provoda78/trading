@@ -2,6 +2,9 @@ from dataclasses import dataclass
 from pathlib import Path
 import sys
 
+from dataclasses import dataclass, field, replace
+from datetime import datetime
+
 import joblib
 import numpy as np
 import pandas as pd
@@ -12,17 +15,17 @@ if __package__ in (None, ""):
 
 from Trading.strategy_manager.HMM_new import GaussianHMM
 from Trading.strategy_manager.get_data import (
-    check_candles,
     clean_candles,
     hour_profile,
     incomplete_days,
-    load_candles_range,
     make_features,
     sequences_to_arrays,
     split_sequences,
 )
 
+ARTIFACT_VERSION = 2
 MODEL_PATH = Path(__file__).with_name("sber_hmm.joblib")
+FEATURE_PARAMS = {"bb_n": 24, "n_fast": 12, "n_slow": 26}
 
 
 @dataclass
@@ -35,6 +38,7 @@ class PreparedHMMData:
     feature_columns: list[str]
     bad_days: pd.DatetimeIndex
     profile: pd.DataFrame
+    clip_bounds: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -43,19 +47,84 @@ class HMMTrainingResult:
     history: list[float]
     data: PreparedHMMData
 
-
-@dataclass
-class HMMModelBundle:
-    model: GaussianHMM
-    scaler: StandardScaler
-    feature_columns: list[str]
-    profile: pd.DataFrame
-
-
 @dataclass
 class ViterbiPath:
     states: np.ndarray
     log_probability: float
+    
+@dataclass
+class HMMModelBundle:
+    """Всё, что нужно боту, чтобы повторить обучающую предобработку и назвать состояния."""
+ 
+    model: GaussianHMM
+    scaler: StandardScaler                 # обучен на train, после клиппинга
+    feature_columns: list[str]
+    profile: pd.DataFrame                  # медианы по (режим, час), только по train
+    state_order: np.ndarray                # state_order[r] = номер в модели у состояния с рангом r
+    state_names: list[str]                 # названия по рангу r (0..k-1)
+    clip_bounds: dict[str, tuple[float, float]] = field(default_factory=dict)
+    # границы клиппинга в исходных единицах признака, применяются ДО scaler
+    regime_start: str = "2025-01-27"
+    feature_params: dict = field(default_factory=dict)   # bb_n, n_fast, n_slow
+    state_summary: pd.DataFrame | None = None            # describe_states на train, для аудита
+    meta: dict = field(default_factory=dict)             # тикер, интервал, периоды, метрики
+ 
+ 
+def build_bundle(
+    model: GaussianHMM,
+    scaler: StandardScaler,
+    feature_columns: list[str],
+    profile: pd.DataFrame,
+    state_order,
+    state_names: list[str],
+    clip_bounds: dict[str, tuple[float, float]] | None = None,
+    regime_start: str = "2025-01-27",
+    feature_params: dict | None = None,
+    state_summary: pd.DataFrame | None = None,
+    meta: dict | None = None,
+) -> HMMModelBundle:
+    """Собрать bundle и сразу проверить согласованность полей."""
+    bundle = HMMModelBundle(
+        model=model,
+        scaler=scaler,
+        feature_columns=list(feature_columns),
+        profile=profile,
+        state_order=np.asarray(state_order, dtype=int),
+        state_names=list(state_names),
+        clip_bounds={k: (float(lo), float(hi)) for k, (lo, hi) in (clip_bounds or {}).items()},
+        regime_start=regime_start,
+        feature_params=dict(feature_params or {}),
+        state_summary=state_summary,
+        meta=dict(meta or {}),
+    )
+    validate_bundle(bundle)
+    return bundle
+ 
+ 
+def validate_bundle(b: HMMModelBundle) -> None:
+    k = b.model.n_states
+    if sorted(b.state_order.tolist()) != list(range(k)):
+        raise ValueError("state_order должен быть перестановкой номеров 0..n_states-1")
+    if len(b.state_names) != k or not all(isinstance(s, str) and s.strip() for s in b.state_names):
+        raise ValueError(f"Нужно ровно {k} непустых названий состояний")
+    if len(set(b.state_names)) != k:
+        raise ValueError("Названия состояний должны быть различными")
+    if b.model.n_features != len(b.feature_columns):
+        raise ValueError("Число признаков модели не совпадает с feature_columns")
+    if len(set(b.feature_columns)) != len(b.feature_columns):
+        raise ValueError("feature_columns содержит повторы")
+    scaler_cols = getattr(b.scaler, "feature_names_in_", None)
+    if scaler_cols is not None and list(scaler_cols) != list(b.feature_columns):
+        raise ValueError("Порядок признаков не совпадает с тем, на котором обучен scaler")
+    if getattr(b.scaler, "n_features_in_", len(b.feature_columns)) != len(b.feature_columns):
+        raise ValueError("Scaler обучен на другом числе признаков")
+    if not isinstance(b.profile, pd.DataFrame) or b.profile.index.nlevels != 2:
+        raise ValueError("profile должен быть DataFrame с индексом (режим, час)")
+    for col, (lo, hi) in b.clip_bounds.items():
+        if col not in b.feature_columns:
+            raise ValueError(f"clip_bounds: признака {col!r} нет в feature_columns")
+        if not (np.isfinite(lo) and np.isfinite(hi) and lo < hi):
+            raise ValueError(f"clip_bounds[{col!r}]: нужно конечное lo < hi")
 
 
 def prepare_hmm_data(
@@ -145,51 +214,59 @@ def fit_hmm(
     return HMMTrainingResult(model=model, history=history, data=data)
 
 
-def save_hmm_model(
-    bundle: HMMModelBundle,
-    path: Path = MODEL_PATH,
-) -> None:
-    """Сохранить модель и параметры подготовки признаков."""
+def save_hmm_model(bundle: HMMModelBundle, path: Path = MODEL_PATH) -> None:
+    """Сохранить модель и всё, что нужно для воспроизведения предобработки и названий."""
+    validate_bundle(bundle)
     path.parent.mkdir(parents=True, exist_ok=True)
     joblib.dump(
         {
+            "artifact_version": ARTIFACT_VERSION,
             "model": bundle.model,
             "scaler": bundle.scaler,
             "feature_columns": bundle.feature_columns,
             "profile": bundle.profile,
+            "state_order": bundle.state_order,
+            "state_names": bundle.state_names,
+            "clip_bounds": bundle.clip_bounds,
+            "regime_start": bundle.regime_start,
+            "feature_params": bundle.feature_params,
+            "state_summary": bundle.state_summary,
+            "meta": {**bundle.meta, "saved_at": datetime.now().isoformat(timespec="seconds")},
         },
         path,
     )
 
 
 def load_hmm_model(path: Path = MODEL_PATH) -> HMMModelBundle:
-    """Загрузить сохранённую модель и параметры подготовки признаков."""
+    """Загрузить артефакт. Файл старого формата не подходит: модель нужно переобучить."""
     saved = joblib.load(path)
     if not isinstance(saved, dict):
         raise ValueError(f"Файл модели имеет неверный формат: {path}")
-
-    model = saved.get("model")
-    scaler = saved.get("scaler")
-    feature_columns = saved.get("feature_columns")
-    profile = saved.get("profile")
-    if (
-        not isinstance(model, GaussianHMM)
-        or not isinstance(scaler, StandardScaler)
-        or not isinstance(feature_columns, list)
-        or not all(isinstance(column, str) for column in feature_columns)
-        or not isinstance(profile, pd.DataFrame)
-    ):
-        raise ValueError(f"Файл модели неполный или несовместимый: {path}")
-    if model.n_features != len(feature_columns):
-        raise ValueError(f"Число признаков модели не совпадает с файлом: {path}")
-
-    return HMMModelBundle(
-        model=model,
-        scaler=scaler,
-        feature_columns=feature_columns,
-        profile=profile,
+    if saved.get("artifact_version") != ARTIFACT_VERSION:
+        raise ValueError(
+            f"Артефакт {path} старого формата (версия {saved.get('artifact_version')!r}, "
+            f"нужна {ARTIFACT_VERSION}): переобучи модель и сохрани заново"
+        )
+    if not isinstance(saved.get("model"), GaussianHMM):
+        raise ValueError(f"В файле нет модели GaussianHMM: {path}")
+    if not isinstance(saved.get("scaler"), StandardScaler):
+        raise ValueError(f"В файле нет StandardScaler: {path}")
+ 
+    bundle = HMMModelBundle(
+        model=saved["model"],
+        scaler=saved["scaler"],
+        feature_columns=list(saved["feature_columns"]),
+        profile=saved["profile"],
+        state_order=np.asarray(saved["state_order"], dtype=int),
+        state_names=list(saved["state_names"]),
+        clip_bounds=dict(saved["clip_bounds"]),
+        regime_start=saved["regime_start"],
+        feature_params=dict(saved["feature_params"]),
+        state_summary=saved.get("state_summary"),
+        meta=dict(saved.get("meta", {})),
     )
-
+    validate_bundle(bundle)
+    return bundle
 
 def viterbi_decode(
     model: GaussianHMM,
@@ -219,55 +296,5 @@ def print_viterbi_paths(
         )
 
 
-def load_HMM(force_retrain: bool = False) -> HMMModelBundle:
-    if MODEL_PATH.is_file() and not force_retrain:
-        bundle = load_hmm_model()
-        print(f"Загружена сохранённая HMM-модель: {MODEL_PATH}")
-        return bundle
-
-    candles = load_candles_range(
-        ticker="SBER",
-        start="2022-12-01",
-        end="2026-12-01",
-        interval="1h",
-    )
-    quality = check_candles(candles)
-    print(
-        f"Свечей: {quality['rows']}; "
-        f"дубликатов: {quality['duplicate_datetimes']}; "
-        f"ошибок high/low: {quality['invalid_high_low']}; "
-        f"неположительный volume: {quality['nonpositive_volume']}"
-    )
-
-    data = prepare_hmm_data(candles)
-    result = fit_hmm(data, n_states=4)
-    bundle = HMMModelBundle(
-        model=result.model,
-        scaler=data.scaler,
-        feature_columns=data.feature_columns,
-        profile=data.profile,
-    )
-    save_hmm_model(bundle)
-    print(
-        f"Обучено состояний: {result.model.n_states}; "
-        f"train-последовательностей: {len(data.train_arrays)}; "
-        f"наблюдений: {sum(map(len, data.train_arrays))}; "
-        f"validation-последовательностей: {len(data.validation_arrays)}"
-    )
-    if result.history:
-        print(f"Итоговый log-likelihood: {result.history[-1]:.3f}")
-
-    train_paths = viterbi_decode(result.model, data.train_arrays)
-    print_viterbi_paths("train", train_paths)
-    if data.validation_arrays:
-        validation_paths = viterbi_decode(
-            result.model,
-            data.validation_arrays,
-        )
-        print_viterbi_paths("validation", validation_paths)
-    print(f"Модель сохранена: {MODEL_PATH}")
-    return bundle
-
-
 if __name__ == "__main__":
-    load_HMM(force_retrain=False)
+    pass

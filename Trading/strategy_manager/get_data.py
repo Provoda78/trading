@@ -158,7 +158,6 @@ def make_features(df: pd.DataFrame, profile: pd.DataFrame, bb_n: int = 24,
     d = df.set_index("datetime")
     ret = np.log(d["close"] / d["close"].shift(1))   # ret считаем ДО удаления аукционов
     d = d.loc[~d["is_auction"]]   
-    hour = d.index.hour
     f = pd.DataFrame(index=d.index)
 
     f["ret"] = ret.loc[d.index]
@@ -344,5 +343,3 @@ if __name__ == '__main__':
     feats = make_features(cleaned, profile)
 
     print(profile)
-    
-    
